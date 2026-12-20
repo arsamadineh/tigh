@@ -1,4 +1,4 @@
-import type { Engine } from '../types';
+import type { Engine } from '../engine-interface';
 
 /**
  * Creates route handlers for Next.js App Router route files (route.ts).
@@ -17,7 +17,8 @@ import type { Engine } from '../types';
 export function createNextHandler(engine: Engine) {
   return async (
     req: globalThis.Request,
-    _ctx?: { params?: Promise<Record<string, string>> | Record<string, string> }
+    // Unused, but Next.js passes it and checks its type against its own route context.
+    _ctx?: any
   ): Promise<globalThis.Response> => {
     return engine.fetch(req);
   };

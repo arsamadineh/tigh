@@ -299,7 +299,7 @@ export class Tigh {
   }
 
   async fetch(request: globalThis.Request): Promise<globalThis.Response> {
-    const url = new URL(request.url);
+    const url = new URL(request.url, 'http://n');
     const headers: Record<string, string> = {};
     request.headers.forEach((v, k) => {
       headers[k.toLowerCase()] = v;

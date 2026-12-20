@@ -1,10 +1,18 @@
 import type {
-  Engine,
+  CircuitBreakerConfig,
+  CircuitBreakerStats,
   EngineConfig,
   EngineRoute,
+  HealthProbeFn,
+  HealthProbeResult,
+  HealthReport,
   HttpMethod,
+  KillSwitchState,
   MiddlewareFn,
   NextFn,
+  PulseConfig,
+  RateLimitConfig,
+  RemoteControlPayload,
   RouteCacheConfig,
   RouteHandler,
   RouteParams,
@@ -12,11 +20,13 @@ import type {
   TighResponse,
   MetricsSnapshot,
 } from './types';
+import type { Engine } from './engine-interface';
 import { TighRadixRouter, normalizePath } from './router/radix-router';
-import { PrebuiltCache, withSingleFlight } from './cache/prebuilt-cache';
+import { PrebuiltCache, withSingleFlight, type CacheItemMeta } from './cache/prebuilt-cache';
 import { TighGcraRateLimiter } from './rate-limiter/gcra';
 import { TighCircuitBreaker, CircuitOpenError } from './circuit-breaker/circuit-breaker';
 import { TighMetrics } from './telemetry/metrics';
+import { TighPulseDaemon } from './telemetry/pulse';
 
 export const DEFAULT_CONFIG: EngineConfig = {
   cache: { maxSize: 2000, defaultTTL: 60000, checkInterval: 30000 },
@@ -52,7 +62,13 @@ function parseBool(v: string | undefined): boolean {
 }
 
 function sortQuery(query: Record<string, string>): string {
-  return Object.keys(query)
+  const keys = Object.keys(query);
+  if (keys.length === 0) return '';
+  if (keys.length === 1) {
+    const k = keys[0]!;
+    return `${k}=${encodeURIComponent(query[k] ?? '')}`;
+  }
+  return keys
     .sort()
     .map((k) => `${k}=${encodeURIComponent(query[k] ?? '')}`)
     .join('&');
@@ -67,6 +83,20 @@ export function simpleHash(s: string): string {
   return Math.abs(h).toString(16);
 }
 
+const sharedEncoder = new TextEncoder();
+
+/** Headers that belong to one client or one exchange and must not be replayed from the cache. */
+const UNCACHED_HEADERS = new Set(['set-cookie', 'x-cache', 'x-request-id', 'date']);
+
+function cacheableHeaders(headers: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => {
+      const key = name.toLowerCase();
+      return !UNCACHED_HEADERS.has(key) && !key.includes('ratelimit');
+    })
+  );
+}
+
 /**
  * Builds an internal TighResponse with a pre-serialized Uint8Array body.
  * Pre-serializing ensures hot-path and cache hits never call JSON.stringify repeatedly.
@@ -77,7 +107,7 @@ export function jsonBody(
   extraHeaders: Record<string, string> = {}
 ): TighResponse {
   const body = typeof value === 'string' ? value : JSON.stringify(value);
-  const bytes = new TextEncoder().encode(body);
+  const bytes = sharedEncoder.encode(body);
   const etag = `W/"${simpleHash(body)}"`;
   return {
     status,
@@ -99,7 +129,7 @@ export function textBody(
   status = 200,
   extraHeaders: Record<string, string> = {}
 ): TighResponse {
-  const bytes = new TextEncoder().encode(value);
+  const bytes = sharedEncoder.encode(value);
   const etag = `W/"${simpleHash(value)}"`;
   return {
     status,
@@ -141,7 +171,7 @@ export function problemResponse(
       'cache-control': 'no-store',
       ...extraHeaders,
     },
-    body: new TextEncoder().encode(body),
+    body: sharedEncoder.encode(body),
   };
 }
 
@@ -161,20 +191,22 @@ export function toWebResponse(res: TighResponse): globalThis.Response {
  * Automatically decodes and normalizes Unicode/Persian path and query parameters to NFC.
  */
 export async function toTighRequest(request: globalThis.Request): Promise<TighRequest> {
-  const url = new URL(request.url);
+  const url = new URL(request.url, 'http://n');
   const pathname = url.pathname;
 
   // NFC-decode Persian / Unicode path
-  const path = pathname
-    .split('/')
-    .map((s) => {
-      try {
-        return decodeURIComponent(s).normalize('NFC');
-      } catch {
-        return s.normalize('NFC');
-      }
-    })
-    .join('/');
+  const path = pathname.includes('%')
+    ? pathname
+        .split('/')
+        .map((s) => {
+          try {
+            return decodeURIComponent(s).normalize('NFC');
+          } catch {
+            return s.normalize('NFC');
+          }
+        })
+        .join('/')
+    : pathname.normalize('NFC');
 
   const query: Record<string, string> = {};
   url.searchParams.forEach((v, k) => {
@@ -187,11 +219,14 @@ export async function toTighRequest(request: globalThis.Request): Promise<TighRe
   });
 
   let body: unknown = undefined;
+  let rawBody: string | Uint8Array | undefined = undefined;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     const ct = headers['content-type'] || '';
     try {
       if (ct.includes('application/json')) {
-        body = await request.clone().json();
+        const text = await request.clone().text();
+        rawBody = text;
+        body = text.length > 0 ? JSON.parse(text) : undefined;
       } else if (
         ct.includes('application/x-www-form-urlencoded') ||
         ct.includes('multipart/form-data')
@@ -204,6 +239,7 @@ export async function toTighRequest(request: globalThis.Request): Promise<TighRe
         body = obj;
       } else {
         const text = await request.clone().text();
+        rawBody = text;
         body = text.length > 0 ? text : undefined;
       }
     } catch {
@@ -225,6 +261,7 @@ export async function toTighRequest(request: globalThis.Request): Promise<TighRe
     query,
     params: {},
     body,
+    rawBody,
     ip: clientIp,
     timestamp: Date.now(),
   };
@@ -239,10 +276,22 @@ export class TighEngine implements Engine {
   readonly rateLimiter: TighGcraRateLimiter;
   readonly circuitBreaker: TighCircuitBreaker;
   readonly metrics: TighMetrics;
-  private readonly config: EngineConfig;
+  private config: EngineConfig;
 
   private routeDefs: Map<string, EngineRoute> = new Map(); // key: "METHOD path"
+  private compiledPipelines: Map<string, RouteHandler> = new Map();
+  private routeRateLimiters: Map<string, TighGcraRateLimiter> = new Map();
+  private routeCircuitBreakers: Map<string, TighCircuitBreaker> = new Map();
+  private namedCircuits: Map<string, TighCircuitBreaker> = new Map();
+  private namedLimiters: Map<string, TighGcraRateLimiter> = new Map();
+  private healthProbes: Map<string, HealthProbeFn> = new Map();
+  private killSwitchState: KillSwitchState = 'ACTIVE';
+  private readonly emergencyLimiter: TighGcraRateLimiter;
+  private remoteConfigListeners: Array<(config: any) => void> = [];
+  private pulseDaemon: TighPulseDaemon | null = null;
+  private routeInflight: Map<string, Promise<TighResponse>> = new Map();
   private middlewares: MiddlewareFn[] = [];
+  private prebuiltCorsHeaders: Record<string, string>;
 
   constructor(config: Partial<EngineConfig> = {}) {
     this.config = {
@@ -256,8 +305,13 @@ export class TighEngine implements Engine {
     this.router = new TighRadixRouter();
     this.cache = new PrebuiltCache(this.config.cache);
     this.rateLimiter = new TighGcraRateLimiter(this.config.rateLimit);
+    this.emergencyLimiter = new TighGcraRateLimiter({
+      ...this.config.rateLimit,
+      maxRequests: Math.max(1, Math.floor(this.config.rateLimit.maxRequests * 0.2)),
+    });
     this.circuitBreaker = new TighCircuitBreaker(this.config.circuitBreaker);
     this.metrics = new TighMetrics();
+    this.prebuiltCorsHeaders = this.buildCorsHeaders();
   }
 
   private routeKey(method: HttpMethod, path: string): string {
@@ -266,12 +320,28 @@ export class TighEngine implements Engine {
 
   route(definition: EngineRoute): Engine {
     const normalizedPath = normalizePath(definition.path);
+    const key = this.routeKey(definition.method, normalizedPath);
     const def: EngineRoute = {
       ...definition,
       path: normalizedPath,
     };
     this.router.addRoute(def.method, def.path, def.handler, []);
-    this.routeDefs.set(this.routeKey(def.method, def.path), def);
+    this.routeDefs.set(key, def);
+
+    if (def.rateLimit && typeof def.rateLimit === 'object') {
+      this.routeRateLimiters.set(
+        key,
+        new TighGcraRateLimiter({ ...this.config.rateLimit, ...def.rateLimit })
+      );
+    }
+    if (def.circuitBreaker && typeof def.circuitBreaker === 'object') {
+      this.routeCircuitBreakers.set(
+        key,
+        new TighCircuitBreaker({ ...this.config.circuitBreaker, ...def.circuitBreaker })
+      );
+    }
+
+    this.compiledPipelines.set(key, this.compileRoutePipeline(key, def));
     return this;
   }
 
@@ -357,18 +427,22 @@ export class TighEngine implements Engine {
       middlewares,
       cache: opts?.cache,
       rateLimit: opts?.rateLimit,
+      circuitBreaker: opts?.circuitBreaker,
     };
     return this.route(def);
   }
 
   use(middleware: MiddlewareFn): Engine {
     this.middlewares.push(middleware);
+    // Clear compiled pipelines so they lazily recompile with the new global middleware
+    this.compiledPipelines.clear();
     return this;
   }
 
   group(prefix: string, callback: (router: Engine) => void): Engine {
     const normalizedPrefix = normalizePath(prefix);
     const subEngine: Engine = {
+      metrics: this.metrics,
       route: (def: EngineRoute) => {
         const fullPath = normalizePath(`${normalizedPrefix}/${def.path.replace(/^\//, '')}`);
         return this.route({ ...def, path: fullPath });
@@ -388,7 +462,6 @@ export class TighEngine implements Engine {
       head: (path, handler, arg3, arg4) =>
         this.head(normalizePath(`${normalizedPrefix}/${path.replace(/^\//, '')}`), handler, arg3 as any, arg4),
       use: (mw) => {
-        // Scoped middleware for this prefix
         this.use(async (req, next) => {
           if (req.path.startsWith(normalizedPrefix)) {
             return mw(req, next);
@@ -402,6 +475,21 @@ export class TighEngine implements Engine {
       handle: (m, p, r) => this.handle(m, p, r),
       flushMetrics: () => this.flushMetrics(),
       invalidateCache: (p) => this.invalidateCache(p),
+      invalidateTag: (t) => this.invalidateTag(t),
+      warmCache: (k, v, ttl, meta) => this.warmCache(k, v, ttl, meta),
+      useCircuit: (name, cfg) => this.useCircuit(name, cfg),
+      useLimiter: (name, cfg) => this.useLimiter(name, cfg),
+      registerProbe: (name, fn) => {
+        this.registerProbe(name, fn);
+        return subEngine;
+      },
+      runHealthProbes: () => this.runHealthProbes(),
+      setKillSwitch: (s) => this.setKillSwitch(s),
+      getKillSwitch: () => this.getKillSwitch(),
+      updateConfig: (p) => this.updateConfig(p),
+      applyRemoteControl: (p) => this.applyRemoteControl(p),
+      onRemoteConfig: (l) => this.onRemoteConfig(l),
+      startPulse: (c) => this.startPulse(c),
       destroy: () => this.destroy(),
       fetch: (r) => this.fetch(r),
     };
@@ -410,7 +498,7 @@ export class TighEngine implements Engine {
     return this;
   }
 
-  private getCorsHeaders(): Record<string, string> {
+  private buildCorsHeaders(): Record<string, string> {
     const c = this.config.cors;
     const origin = Array.isArray(c.origin) ? c.origin.join(', ') : c.origin;
     const headers: Record<string, string> = {
@@ -425,16 +513,38 @@ export class TighEngine implements Engine {
     return headers;
   }
 
-  private async executeRouteChain(
-    def: EngineRoute,
-    req: TighRequest
-  ): Promise<TighResponse> {
+  /**
+   * Compiles the middleware + telemetry + S3-FIFO cache + single-flight + SWR + circuit breaker
+   * pipeline ONCE per route, avoiding per-request array/closure allocations on the hot path.
+   */
+  private compileRoutePipeline(key: string, def: EngineRoute): RouteHandler {
     const middlewares: MiddlewareFn[] = [
       ...this.middlewares,
       ...(def.middlewares || []),
     ];
 
-    // Metrics tracking middleware
+    // 1. Per-route GCRA rate limiter (if configured on route)
+    const routeLimiter = this.routeRateLimiters.get(key);
+    if (routeLimiter) {
+      middlewares.push(async (r, next) => {
+        const res = routeLimiter.check(r);
+        const rlHeaders = routeLimiter.headers(res);
+        if (!res.allowed) {
+          return jsonBody(
+            { error: 'Too Many Requests', message: 'Route rate limit exceeded' },
+            429,
+            rlHeaders
+          );
+        }
+        const downstream = await next();
+        return {
+          ...downstream,
+          headers: { ...rlHeaders, ...downstream.headers },
+        };
+      });
+    }
+
+    // 2. Metrics tracking middleware
     if (this.config.enableMetrics) {
       middlewares.push(async (r, next) => {
         const started = performance.now();
@@ -459,46 +569,102 @@ export class TighEngine implements Engine {
       });
     }
 
-    // Prebuilt Cache with Single-Flight request coalescing
+    // 3. Zero-Decode PrebuiltCache + True Single-Flight Coalescing + Stale-While-Revalidate (SWR)
     if (this.config.enableCache && def.cache) {
       const cacheConfig = def.cache;
-      const cacheKey = cacheConfig.key
-        ? cacheConfig.key(req)
-        : `${req.method}:${req.path}?${sortQuery(req.query)}`;
-
-      const cc = req.headers['cache-control'] || '';
-      const bypass =
-        parseBool(req.query.random) ||
-        cc.includes('no-cache') ||
-        cc.includes('no-store') ||
-        (cacheConfig.shouldCache && !cacheConfig.shouldCache(req));
+      const keyFn = cacheConfig.key;
+      const shouldCacheFn = cacheConfig.shouldCache;
+      const ttl = cacheConfig.ttl;
+      const swr = cacheConfig.swr;
+      const tags = cacheConfig.tags;
 
       middlewares.push(async (r, next) => {
+        const cc = r.headers['cache-control'] || '';
+        const bypass =
+          parseBool(r.query.random) ||
+          cc.includes('no-cache') ||
+          cc.includes('no-store') ||
+          (shouldCacheFn && !shouldCacheFn(r));
+
         if (bypass) return next();
 
-        const cached = this.cache.get(cacheKey);
-        if (cached) {
-          const response = jsonBody(
-            new TextDecoder().decode(cached),
-            200,
-            { 'x-cache': 'HIT' }
-          );
+        const cacheKey = keyFn
+          ? keyFn(r)
+          : `${r.method}:${r.path}?${sortQuery(r.query)}`;
+
+        // Fast-path zero-decode lookup
+        const entry = this.cache.getEntry(cacheKey);
+        if (entry) {
+          const { item, isStale } = entry;
+          if (isStale) {
+            // Stale-While-Revalidate: trigger non-blocking background refresh
+            if (!this.routeInflight.has(cacheKey)) {
+              const bgPromise = (async () => {
+                try {
+                  const fresh = await next();
+                  if (fresh.status >= 200 && fresh.status < 300 && fresh.body !== null) {
+                    this.cache.set(cacheKey, fresh.body, ttl, {
+                      swr,
+                      etag: fresh.headers.etag,
+                      contentType: fresh.headers['content-type'],
+                      status: fresh.status,
+                      tags,
+                      headers: cacheableHeaders(fresh.headers),
+                    });
+                  }
+                  return fresh;
+                } finally {
+                  this.routeInflight.delete(cacheKey);
+                }
+              })();
+              this.routeInflight.set(cacheKey, bgPromise);
+            }
+          }
+
           return {
-            ...response,
-            body: cached,
+            status: item.status ?? 200,
+            headers: {
+              'content-type': item.contentType ?? 'application/json; charset=utf-8',
+              'cache-control': 'private, max-age=0',
+              ...item.headers,
+              ...(item.etag ? { etag: item.etag } : {}),
+              'x-cache': isStale ? 'STALE' : 'HIT',
+            },
+            body: item.value,
           };
         }
 
-        const response = await next();
-        if (response.status >= 200 && response.status < 300 && response.body !== null) {
-          const bytes = response.body;
-          await withSingleFlight(
-            this.cache,
-            cacheKey,
-            () => Promise.resolve(bytes),
-            cacheConfig.ttl
-          );
+        // True Single-Flight Request Coalescing on Cold Cache Miss
+        const existingInflight = this.routeInflight.get(cacheKey);
+        if (existingInflight) {
+          const coalesced = await existingInflight;
+          return {
+            ...coalesced,
+            headers: { ...coalesced.headers, 'x-cache': 'HIT' },
+          };
         }
+
+        const flightPromise = (async () => {
+          try {
+            const response = await next();
+            if (response.status >= 200 && response.status < 300 && response.body !== null) {
+              this.cache.set(cacheKey, response.body, ttl, {
+                swr,
+                etag: response.headers.etag,
+                contentType: response.headers['content-type'],
+                status: response.status,
+                tags,
+                headers: cacheableHeaders(response.headers),
+              });
+            }
+            return response;
+          } finally {
+            this.routeInflight.delete(cacheKey);
+          }
+        })();
+
+        this.routeInflight.set(cacheKey, flightPromise);
+        const response = await flightPromise;
         return {
           ...response,
           headers: { ...response.headers, 'x-cache': 'MISS' },
@@ -506,56 +672,92 @@ export class TighEngine implements Engine {
       });
     }
 
-    // Circuit breaker around actual route handler
-    const wrappedHandler: RouteHandler = async (r: TighRequest): Promise<TighResponse> => {
-      if (this.config.enableCircuitBreaker) {
-        return this.circuitBreaker.execute(() => def.handler(r));
-      }
-      return def.handler(r);
-    };
+    // 4. Circuit breaker around actual route handler
+    const routeCb =
+      def.circuitBreaker === false
+        ? null
+        : this.routeCircuitBreakers.get(key) ??
+          (this.config.enableCircuitBreaker ? this.circuitBreaker : null);
 
-    middlewares.push(async (r) => wrappedHandler(r));
+    const terminalHandler: RouteHandler = routeCb
+      ? (r: TighRequest) => routeCb.execute(() => def.handler(r))
+      : (r: TighRequest) => def.handler(r);
 
-    let index = 0;
-    const next: NextFn = async (): Promise<TighResponse> => {
-      if (index < middlewares.length) {
-        const mw = middlewares[index++]!;
-        return mw(req, next);
-      }
-      return emptyBody(204);
-    };
+    // Compose middleware chain right-to-left into a single function
+    let composed: RouteHandler = terminalHandler;
+    for (let i = middlewares.length - 1; i >= 0; i--) {
+      const mw = middlewares[i]!;
+      const nextHandler = composed;
+      composed = (req: TighRequest) => Promise.resolve(mw(req, () => Promise.resolve(nextHandler(req))));
+    }
 
-    return next();
+    return composed;
+  }
+
+  private isHealthOrTelemetryPath(normalizedPath: string): boolean {
+    return (
+      normalizedPath === '/health' ||
+      normalizedPath === '/metrics' ||
+      normalizedPath === '/telemetry' ||
+      normalizedPath.endsWith('/health') ||
+      normalizedPath.endsWith('/metrics') ||
+      normalizedPath.endsWith('/telemetry')
+    );
   }
 
   async handle(method: HttpMethod, path: string, req: TighRequest): Promise<TighResponse> {
-    const corsHeaders = this.getCorsHeaders();
+    const corsHeaders = this.prebuiltCorsHeaders;
     const normalized = normalizePath(path);
     req.path = normalized;
 
-    // Rate limiter check
-    let rateHeaders: Record<string, string> = {};
-    if (this.config.enableRateLimit) {
-      const rateResult = this.rateLimiter.check(req);
-      rateHeaders = this.rateLimiter.headers(rateResult);
-      if (!rateResult.allowed) {
-        if (this.config.enableMetrics) {
-          this.metrics.recordRequest(method, normalized, 429, 0);
-        }
-        return jsonBody(
-          { error: 'Too Many Requests', message: 'Rate limit exceeded' },
-          429,
-          { ...corsHeaders, ...rateHeaders }
-        );
+    // 0. Control-Plane Kill-Switch Enforcement
+    if (this.killSwitchState === 'SUSPENDED') {
+      if (this.config.enableMetrics) {
+        this.metrics.recordRequest(method, normalized, 503, 0);
       }
+      return problemResponse(
+        503,
+        'Service Suspended',
+        'Service suspended by control plane',
+        this.config.problemBaseUrl || 'about:blank',
+        corsHeaders
+      );
+    }
+
+    if (this.killSwitchState === 'MAINTENANCE' && !this.isHealthOrTelemetryPath(normalized)) {
+      if (this.config.enableMetrics) {
+        this.metrics.recordRequest(method, normalized, 503, 0);
+      }
+      return problemResponse(
+        503,
+        'Service Unavailable',
+        'Service is currently in maintenance mode',
+        this.config.problemBaseUrl || 'about:blank',
+        { ...corsHeaders, 'Retry-After': '60' }
+      );
     }
 
     // Fast-path OPTIONS handling for CORS preflight
     if (method === 'OPTIONS') {
       return {
         ...emptyBody(204),
-        headers: { ...corsHeaders, ...rateHeaders },
+        headers: { ...corsHeaders },
       };
+    }
+
+    if (this.killSwitchState === 'THROTTLED') {
+      const emergencyRate = this.emergencyLimiter.check(req);
+      const emergencyHeaders = this.emergencyLimiter.headers(emergencyRate);
+      if (!emergencyRate.allowed) {
+        if (this.config.enableMetrics) {
+          this.metrics.recordRequest(method, normalized, 429, 0);
+        }
+        return jsonBody(
+          { error: 'Too Many Requests', message: 'Emergency throttle limit exceeded' },
+          429,
+          { ...corsHeaders, ...emergencyHeaders }
+        );
+      }
     }
 
     // HEAD requests match GET routes
@@ -572,15 +774,39 @@ export class TighEngine implements Engine {
       if (this.config.enableMetrics) {
         this.metrics.recordRequest(method, normalized, 404, 0);
       }
-      return { ...res, headers: { ...res.headers, ...corsHeaders, ...rateHeaders } };
+      return { ...res, headers: { ...res.headers, ...corsHeaders } };
     }
 
     req.params = match.params;
-    const def = this.routeDefs.get(this.routeKey(match.route.method, match.route.path))!;
+    const key = this.routeKey(match.route.method, match.route.path);
+    const def = this.routeDefs.get(key)!;
+
+    // Global rate limiter check (unless explicitly disabled on this route via rateLimit: false)
+    let rateHeaders: Record<string, string> = {};
+    if (this.config.enableRateLimit && def.rateLimit !== false) {
+      const rateResult = this.rateLimiter.check(req);
+      rateHeaders = this.rateLimiter.headers(rateResult);
+      if (!rateResult.allowed) {
+        if (this.config.enableMetrics) {
+          this.metrics.recordRequest(method, normalized, 429, 0);
+        }
+        return jsonBody(
+          { error: 'Too Many Requests', message: 'Rate limit exceeded' },
+          429,
+          { ...corsHeaders, ...rateHeaders }
+        );
+      }
+    }
+
+    let pipeline = this.compiledPipelines.get(key);
+    if (!pipeline) {
+      pipeline = this.compileRoutePipeline(key, def);
+      this.compiledPipelines.set(key, pipeline);
+    }
 
     let response: TighResponse;
     try {
-      response = await this.executeRouteChain(def, req);
+      response = await pipeline(req);
     } catch (error) {
       const err = error as Error;
       if (err instanceof CircuitOpenError) {
@@ -622,6 +848,7 @@ export class TighEngine implements Engine {
         headers: {
           etag: response.headers.etag,
           'cache-control': response.headers['cache-control'] ?? 'private, max-age=0',
+          ...(response.headers['x-cache'] ? { 'x-cache': response.headers['x-cache'] } : {}),
         },
         body: null,
       };
@@ -629,7 +856,7 @@ export class TighEngine implements Engine {
 
     return {
       ...response,
-      headers: { ...corsHeaders, ...response.headers, ...rateHeaders },
+      headers: { ...corsHeaders, ...rateHeaders, ...response.headers },
     };
   }
 
@@ -639,19 +866,315 @@ export class TighEngine implements Engine {
     return toWebResponse(res);
   }
 
-  flushMetrics(): MetricsSnapshot {
-    this.metrics.updateCacheStats(
-      this.cache.getStats().hits,
-      this.cache.getStats().misses,
-      this.cache.getStats().size,
-      this.cache.getStats().memoryBytes
+  /**
+   * Registers or retrieves a named standalone circuit breaker on the engine instance.
+   */
+  useCircuit(name: string, config?: Partial<CircuitBreakerConfig>): TighCircuitBreaker {
+    const existing = this.namedCircuits.get(name);
+    if (existing) {
+      if (config) {
+        existing.updateConfig(config);
+      }
+      return existing;
+    }
+    const cb = new TighCircuitBreaker({ ...this.config.circuitBreaker, ...config });
+    this.namedCircuits.set(name, cb);
+    return cb;
+  }
+
+  /**
+   * Registers or retrieves a named standalone GCRA rate limiter on the engine instance.
+   */
+  useLimiter(name: string, config?: Partial<RateLimitConfig>): TighGcraRateLimiter {
+    const existing = this.namedLimiters.get(name);
+    if (existing) {
+      if (config) {
+        existing.updateConfig(config);
+      }
+      return existing;
+    }
+    const limiter = new TighGcraRateLimiter({ ...this.config.rateLimit, ...config });
+    this.namedLimiters.set(name, limiter);
+    return limiter;
+  }
+
+  /**
+   * Registers a named health check probe function.
+   */
+  registerProbe(name: string, probeFn: HealthProbeFn): Engine {
+    this.healthProbes.set(name, probeFn);
+    return this;
+  }
+
+  /**
+   * Executes all registered health check probes and returns an aggregated status report.
+   */
+  async runHealthProbes(): Promise<HealthReport> {
+    const probes: Record<string, HealthProbeResult> = {};
+    const entries = [...this.healthProbes.entries()];
+
+    await Promise.all(
+      entries.map(async ([name, probeFn]) => {
+        const started = performance.now();
+        try {
+          const res = await probeFn();
+          const latencyMs = Number((performance.now() - started).toFixed(2));
+          if (typeof res === 'boolean') {
+            probes[name] = {
+              status: res ? 'healthy' : 'unhealthy',
+              latencyMs,
+            };
+          } else {
+            probes[name] = {
+              ...res,
+              latencyMs: res.latencyMs ?? latencyMs,
+            };
+          }
+        } catch (err) {
+          const latencyMs = Number((performance.now() - started).toFixed(2));
+          probes[name] = {
+            status: 'unhealthy',
+            latencyMs,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })
     );
+
+    let status: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
+    for (const probe of Object.values(probes)) {
+      if (probe.status === 'unhealthy') {
+        status = 'unhealthy';
+        break;
+      }
+      if (probe.status === 'degraded') {
+        status = 'degraded';
+      }
+    }
+
+    return {
+      ok: status === 'healthy',
+      status,
+      timestamp: Date.now(),
+      probes,
+    };
+  }
+
+  /**
+   * Sets the engine runtime kill-switch state.
+   */
+  setKillSwitch(state: KillSwitchState): void {
+    this.killSwitchState = state;
+  }
+
+  /**
+   * Gets the current engine runtime kill-switch state.
+   */
+  getKillSwitch(): KillSwitchState {
+    return this.killSwitchState;
+  }
+
+  /**
+   * Dynamically mutates engine, rate limiter, and circuit breaker configuration in-place.
+   */
+  updateConfig(partial: Partial<EngineConfig>): void {
+    this.config = {
+      ...this.config,
+      ...partial,
+      cache: { ...this.config.cache, ...partial.cache },
+      rateLimit: { ...this.config.rateLimit, ...partial.rateLimit },
+      circuitBreaker: { ...this.config.circuitBreaker, ...partial.circuitBreaker },
+      cors: { ...this.config.cors, ...partial.cors },
+    };
+
+    if (partial.rateLimit) {
+      this.rateLimiter.updateConfig(this.config.rateLimit);
+      this.emergencyLimiter.updateConfig({
+        ...this.config.rateLimit,
+        maxRequests: Math.max(1, Math.floor(this.config.rateLimit.maxRequests * 0.2)),
+      });
+      for (const [key, limiter] of this.routeRateLimiters.entries()) {
+        const def = this.routeDefs.get(key);
+        limiter.updateConfig({
+          ...this.config.rateLimit,
+          ...(def?.rateLimit && typeof def.rateLimit === 'object' ? def.rateLimit : {}),
+        });
+      }
+    }
+
+    if (partial.circuitBreaker) {
+      this.circuitBreaker.updateConfig(this.config.circuitBreaker);
+      for (const [key, cb] of this.routeCircuitBreakers.entries()) {
+        const def = this.routeDefs.get(key);
+        cb.updateConfig({
+          ...this.config.circuitBreaker,
+          ...(def?.circuitBreaker && typeof def.circuitBreaker === 'object'
+            ? def.circuitBreaker
+            : {}),
+        });
+      }
+    }
+
+    if (partial.cors) {
+      this.prebuiltCorsHeaders = this.buildCorsHeaders();
+    }
+
+    if (
+      partial.enableMetrics !== undefined ||
+      partial.enableCache !== undefined ||
+      partial.enableCircuitBreaker !== undefined
+    ) {
+      this.compiledPipelines.clear();
+    }
+  }
+
+  /**
+   * Applies a remote control-plane payload (kill-switch, circuit overrides, cache invalidations,
+   * and custom typed remoteConfig broadcast).
+   */
+  applyRemoteControl<T = Record<string, unknown>>(payload: RemoteControlPayload<T>): void {
+    if (payload.killSwitch) {
+      this.setKillSwitch(payload.killSwitch);
+    }
+
+    if (payload.engineConfig) {
+      this.updateConfig(payload.engineConfig);
+    }
+
+    if (payload.circuitOverrides) {
+      for (const [name, state] of Object.entries(payload.circuitOverrides)) {
+        if (name === 'global' || name === 'default') {
+          this.circuitBreaker.forceState(state);
+        }
+        this.useCircuit(name).forceState(state);
+        const routeCb = this.routeCircuitBreakers.get(name);
+        if (routeCb) {
+          routeCb.forceState(state);
+        }
+      }
+    }
+
+    if (payload.rateLimitOverrides) {
+      for (const [name, cfg] of Object.entries(payload.rateLimitOverrides)) {
+        this.useLimiter(name, cfg);
+      }
+    }
+
+    if (payload.cacheInvalidations) {
+      if (Array.isArray(payload.cacheInvalidations)) {
+        for (const item of payload.cacheInvalidations) {
+          this.invalidateTag(item);
+          this.invalidateCache(item);
+        }
+      } else {
+        if (payload.cacheInvalidations.tags) {
+          for (const tag of payload.cacheInvalidations.tags) {
+            this.invalidateTag(tag);
+          }
+        }
+        if (payload.cacheInvalidations.patterns) {
+          for (const pattern of payload.cacheInvalidations.patterns) {
+            this.invalidateCache(pattern);
+          }
+        }
+      }
+    }
+
+    if (payload.remoteConfig !== undefined) {
+      for (const listener of this.remoteConfigListeners) {
+        listener(payload.remoteConfig);
+      }
+    }
+  }
+
+  /**
+   * Subscribes to custom remote configuration updates broadcast via `applyRemoteControl`.
+   * Returns an unsubscribe function.
+   */
+  onRemoteConfig<T = Record<string, unknown>>(listener: (config: T) => void): () => void {
+    this.remoteConfigListeners.push(listener);
+    return () => {
+      const idx = this.remoteConfigListeners.indexOf(listener);
+      if (idx > -1) {
+        this.remoteConfigListeners.splice(idx, 1);
+      }
+    };
+  }
+
+  /**
+   * Starts the periodic control-plane pulse daemon if `config.endpointUrl` is non-empty.
+   */
+  startPulse(config: PulseConfig): TighPulseDaemon {
+    if (this.pulseDaemon) {
+      this.pulseDaemon.stop();
+      this.pulseDaemon = null;
+    }
+    const daemon = new TighPulseDaemon(this, config);
+    if (!config?.endpointUrl || config.endpointUrl.trim() === '') {
+      return daemon;
+    }
+    this.pulseDaemon = daemon;
+    this.pulseDaemon.start();
+    return this.pulseDaemon;
+  }
+
+  /**
+   * Stops the active control-plane pulse daemon if running.
+   */
+  stopPulse(): void {
+    if (this.pulseDaemon) {
+      this.pulseDaemon.stop();
+      this.pulseDaemon = null;
+    }
+  }
+
+  /**
+   * Pre-warms a serialized JSON value directly into S3-FIFO PrebuiltCache with ETag & tags.
+   */
+  warmCache(key: string, value: unknown, ttl?: number, meta?: CacheItemMeta): void {
+    const bodyStr = typeof value === 'string' ? value : JSON.stringify(value);
+    const bytes = sharedEncoder.encode(bodyStr);
+    const etag = `W/"${simpleHash(bodyStr)}"`;
+    this.cache.set(key, bytes, ttl, {
+      etag,
+      contentType: 'application/json; charset=utf-8',
+      status: 200,
+      ...meta,
+    });
+  }
+
+  flushMetrics(): MetricsSnapshot {
+    const cStats = this.cache.getStats();
+    this.metrics.updateCacheStats(
+      cStats.hits,
+      cStats.misses,
+      cStats.size,
+      cStats.memoryBytes
+    );
+    const rlStats = this.rateLimiter.getStats();
     this.metrics.updateRateLimitStats(
-      this.rateLimiter.getStats().totalRequests,
-      this.rateLimiter.getStats().rejected,
-      this.rateLimiter.getStats().byKey
+      rlStats.totalRequests,
+      rlStats.rejected,
+      rlStats.byKey
     );
     this.metrics.updateCircuitBreakerStats(this.circuitBreaker.getStats());
+
+    const namedCircuitsStats: Record<string, CircuitBreakerStats> = {};
+    for (const [name, cb] of this.namedCircuits.entries()) {
+      namedCircuitsStats[name] = cb.getStats();
+    }
+    this.metrics.updateNamedCircuits(namedCircuitsStats);
+
+    const namedLimitersStats: Record<string, { totalRequests: number; rejected: number }> = {};
+    for (const [name, limiter] of this.namedLimiters.entries()) {
+      const s = limiter.getStats();
+      namedLimitersStats[name] = {
+        totalRequests: s.totalRequests,
+        rejected: s.rejected,
+      };
+    }
+    this.metrics.updateNamedLimiters(namedLimitersStats);
+
     return this.metrics.snapshot();
   }
 
@@ -659,11 +1182,29 @@ export class TighEngine implements Engine {
     return this.cache.invalidatePattern(pattern);
   }
 
+  invalidateTag(tag: string): number {
+    return this.cache.invalidateTag(tag);
+  }
+
   destroy(): void {
+    this.stopPulse();
     this.cache.destroy();
     this.rateLimiter.destroy();
+    this.emergencyLimiter.destroy();
+    for (const rl of this.routeRateLimiters.values()) rl.destroy();
+    this.routeRateLimiters.clear();
+    for (const rl of this.namedLimiters.values()) rl.destroy();
+    this.namedLimiters.clear();
     this.circuitBreaker.reset();
+    for (const cb of this.routeCircuitBreakers.values()) cb.reset();
+    this.routeCircuitBreakers.clear();
+    for (const cb of this.namedCircuits.values()) cb.reset();
+    this.namedCircuits.clear();
+    this.healthProbes.clear();
+    this.remoteConfigListeners = [];
     this.routeDefs.clear();
+    this.compiledPipelines.clear();
+    this.routeInflight.clear();
     this.metrics.reset();
   }
 }

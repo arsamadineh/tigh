@@ -1,282 +1,146 @@
 # Tigh Usage Guide
 
-## Table of Contents
-1. [Installation](#installation)
-2. [Basic Setup](#basic-setup)
-3. [Routing](#routing)
-4. [Caching](#caching)
-5. [Rate Limiting](#rate-limiting)
-6. [Middleware](#middleware)
-7. [Circuit Breaker](#circuit-breaker)
-8. [Metrics](#metrics)
-9. [Real-World Example](#real-world-example)
+This guide covers Tigh 2. See the [README](README.md) for installation and runtime adapters.
 
-## Installation
-
-```bash
-npm install tigh
-```
-
-## Basic Setup
+## Create an engine
 
 ```typescript
-import { Tigh } from 'tigh';
+import { TighEngine, jsonBody, problemResponse } from 'tigh';
 
-// Create engine with default config
-const engine = new Tigh();
-
-// Or with custom config
-const engine = new Tigh({
-  enableCache: true,
-  enableRateLimit: true,
-  enableMetrics: true,
-  enableCircuitBreaker: true,
+const engine = new TighEngine({
+  cache: { maxSize: 5000, defaultTTL: 60000, checkInterval: 30000 },
+  rateLimit: { maxRequests: 120, windowMs: 60000, strategy: 'gcra' },
 });
 ```
 
-## Routing
+Every option has a default, so `new TighEngine()` also works. Call `engine.destroy()` when you shut down.
 
-### Simple Routes
+## Routes
 
 ```typescript
-engine.get('/api/quotes', async (req) => {
-  return {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: { quotes: [] },
-  };
-});
+engine.get('/users', (req) => jsonBody({ page: Number(req.query.page ?? 1) }));
+engine.get('/users/[id]', (req) => jsonBody({ id: req.params.id }));
+engine.post('/users', (req) => jsonBody(req.body, 201));
 
-engine.post('/api/quotes', async (req) => {
-  return {
-    status: 201,
-    headers: { 'Content-Type': 'application/json' },
-    body: { id: 1, ...req.body },
-  };
-});
-
-engine.delete('/api/quotes/:id', async (req) => {
-  return {
-    status: 204,
-    headers: {},
-    body: null,
-  };
+engine.group('/v1', (v1) => {
+  v1.get('/status', () => jsonBody({ ok: true }));
 });
 ```
 
-### Path Parameters
-
-```typescript
-engine.get('/api/posts/:postId/comments/:commentId', async (req) => {
-  const { postId, commentId } = req.params;
-  return {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: { postId, commentId },
-  };
-});
-```
-
-### Query Parameters
-
-```typescript
-engine.get('/api/search', async (req) => {
-  const { q, limit } = req.query;
-  return {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: { query: q, results: [] },
-  };
-});
-```
+Handlers return a response built with `jsonBody`, `textBody`, `emptyBody` or `problemResponse`. Paths and query values are decoded and normalized to Unicode NFC. Every `GET` route also answers `HEAD`.
 
 ## Caching
 
-### Enable Caching
+Caching is off for a route until you give it a `cache` option.
 
 ```typescript
-engine.get(
-  '/api/config',
-  async (req) => {
-    return {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: { config: 'data' },
-    };
+engine.get('/products', async () => jsonBody(await loadProducts()), {
+  cache: {
+    ttl: 60000,
+    swr: 300000,
+    tags: ['products'],
+    key: (req) => `products:${req.query.category ?? 'all'}`,
   },
-  {
-    cache: {
-      ttl: 3600000, // 1 hour
-    },
-  }
-);
+});
+
+engine.invalidateTag('products');
+engine.invalidateCache('products:*');
 ```
 
-### Custom Cache Keys
+`ttl` is how long an entry is fresh, in milliseconds. During the `swr` window after that, the old response is served while one background request refreshes it. Only 2xx responses are stored. A request with `Cache-Control: no-cache` or `?random=true` skips the cache.
+
+A cached response keeps its status and headers. `Set-Cookie` and rate limit headers are never stored.
+
+## Rate limiting
 
 ```typescript
-engine.get(
-  '/api/user/:userId/profile',
-  async (req) => {
-    return {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-      body: { profile: 'data' },
-    };
-  },
-  {
-    cache: {
-      ttl: 300000,
-      key: (req) => `user:${req.params.userId}:profile`,
-    },
-  }
-);
-```
-
-### Cache Invalidation
-
-```typescript
-engine.invalidateCache('user:*:profile');
-engine.invalidateCache('quote:*');
-```
-
-## Rate Limiting
-
-### Global Rate Limit
-
-```typescript
-const engine = new Tigh({
+const engine = new TighEngine({
   rateLimit: {
-    windowMs: 60000,
     maxRequests: 100,
-    strategy: 'token-bucket',
+    windowMs: 60000,
+    strategy: 'gcra',
+    keyGenerator: (req) => req.headers['x-api-key'] ?? req.ip,
   },
 });
+
+engine.post('/login', login, { rateLimit: { maxRequests: 5, windowMs: 60000 } });
+engine.get('/health', health, { rateLimit: false });
 ```
 
-### Custom Key Generator
-
-```typescript
-const engine = new Tigh({
-  rateLimit: {
-    keyGenerator: (req) => {
-      return req.headers['x-user-id'] || req.ip;
-    },
-  },
-});
-```
+Rejected requests get a 429 response with `Retry-After`. Limits are kept in the memory of one process, so each instance counts separately.
 
 ## Middleware
 
-### Built-in Middleware
-
-```typescript
-import { corsMiddleware, timingMiddleware } from 'tigh';
-
-engine.use(corsMiddleware({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT', 'DELETE'],
-  headers: ['Content-Type', 'Authorization'],
-}));
-
-engine.use(timingMiddleware());
-```
-
-### Custom Middleware
-
 ```typescript
 engine.use(async (req, next) => {
-  console.log(`→ ${req.method} ${req.path}`);
-  const res = await next();
-  console.log(`← ${res.status}`);
-  return res;
+  if (req.path.startsWith('/admin') && req.headers.authorization !== `Bearer ${token}`) {
+    return problemResponse(401, 'Unauthorized', 'A valid token is required');
+  }
+  return next();
 });
 ```
 
-## Circuit Breaker
+## Circuit breaker
+
+All routes share one circuit by default. Use a named circuit for each service you depend on, so one failing service does not block the others.
 
 ```typescript
-const engine = new Tigh({
-  circuitBreaker: {
-    failureThreshold: 5,
-    recoveryTimeout: 30000,
-    halfOpenMaxAttempts: 3,
-  },
+const payments = engine.useCircuit('payments', {
+  failureThreshold: 3,
+  recoveryTimeout: 10000,
+});
+
+engine.post('/pay', async (req) => {
+  const receipt = await payments.execute(() => charge(req.body));
+  return jsonBody(receipt);
 });
 ```
+
+While a circuit is open, the engine answers 503 with `Retry-After`.
 
 ## Metrics
 
 ```typescript
-const metrics = engine.flushMetrics();
+engine.get('/metrics', () => {
+  engine.flushMetrics();
+  return textBody(engine.metrics.toPrometheus());
+});
 
-console.log(metrics.requests.total);
-console.log(metrics.latency.p99);
-console.log(metrics.cache.hitRate);
-console.log(metrics.circuitBreaker.state);
+engine.metrics.incrementCounter('orders_total');
+const { latency, cache } = engine.flushMetrics();
 ```
 
-## Real-World Example
+## Health and maintenance
 
 ```typescript
-import { Tigh, corsMiddleware } from 'tigh';
-
-const engine = new Tigh({
-  cache: { maxSize: 5000, defaultTTL: 300000 },
-  rateLimit: { windowMs: 60000, maxRequests: 1000 },
-  enableMetrics: true,
+engine.registerProbe('database', async () => {
+  await db.query('select 1');
+  return true;
 });
 
-engine.use(corsMiddleware({ origin: '*' }));
-
-// List quotes (cached 5 minutes)
-engine.get('/api/quotes', async (req) => {
-  return {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: { quotes: [] },
-  };
-}, { cache: { ttl: 300000 } });
-
-// Get quote by ID (cached per ID)
-engine.get('/api/quotes/:id', async (req) => {
-  return {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-    body: { id: req.params.id, text: 'Quote text...' },
-  };
-}, {
-  cache: {
-    ttl: 600000,
-    key: (req) => `quote:${req.params.id}`,
-  },
+engine.get('/health', async () => {
+  const report = await engine.runHealthProbes();
+  return jsonBody(report, report.ok ? 200 : 503);
 });
 
-// Create quote
-engine.post('/api/quotes', async (req) => {
-  const { text } = req.body as { text: string };
-  
-  // Invalidate list cache
-  engine.invalidateCache('quote:*');
-  
-  return {
-    status: 201,
-    headers: { 'Content-Type': 'application/json' },
-    body: { id: Date.now(), text },
-  };
-});
-
-// Cleanup on shutdown
-process.on('SIGINT', () => {
-  engine.destroy();
-  process.exit(0);
-});
+engine.setKillSwitch('MAINTENANCE');
 ```
 
-## Best Practices
+In `MAINTENANCE`, health and metrics routes keep answering. In `SUSPENDED`, nothing does.
 
-1. Cache strategically - focus on read-heavy data
-2. Monitor metrics - set up alerts for anomalies
-3. Test circuit breaker - simulate failures to verify recovery
-4. Clean up resources - call `engine.destroy()` on shutdown
-5. Use appropriate TTLs - balance freshness with performance
+## Code written for 0.x
+
+The old `Tigh` class is still exported and takes plain objects as bodies:
+
+```typescript
+import { Tigh } from 'tigh';
+
+const legacy = new Tigh();
+legacy.get('/hello', async () => ({
+  status: 200,
+  headers: { 'Content-Type': 'application/json' },
+  body: { message: 'Hello' },
+}));
+```
+
+Use `TighEngine` for new code.

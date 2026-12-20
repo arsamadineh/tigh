@@ -179,4 +179,22 @@ describe('TighEngine (Full Web-Standard Server)', () => {
     expect(res3.headers.get('retry-after')).toBeTruthy();
     engine.destroy();
   });
+
+  test('cache hits replay handler headers but never Set-Cookie', async () => {
+    const engine = new TighEngine({ enableRateLimit: false });
+    engine.get(
+      '/list',
+      () => jsonBody([1], 200, { Link: '</list?page=2>; rel="next"', 'Set-Cookie': 'sid=1' }),
+      { cache: { ttl: 60000 } }
+    );
+
+    const miss = await engine.fetch(new Request('http://localhost/list'));
+    expect(miss.headers.get('x-cache')).toBe('MISS');
+
+    const hit = await engine.fetch(new Request('http://localhost/list'));
+    expect(hit.headers.get('x-cache')).toBe('HIT');
+    expect(hit.headers.get('link')).toBe('</list?page=2>; rel="next"');
+    expect(hit.headers.get('set-cookie')).toBeNull();
+    engine.destroy();
+  });
 });

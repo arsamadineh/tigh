@@ -29,6 +29,9 @@ export class TighCache {
   private startCleanup(): void {
     if (this.config.checkInterval > 0) {
       this.cleanupTimer = setInterval(() => this.evictExpired(), this.config.checkInterval);
+      if (typeof (this.cleanupTimer as any)?.unref === 'function') {
+        (this.cleanupTimer as any).unref();
+      }
     }
   }
 

@@ -68,7 +68,7 @@ describe('Tigh Runtime Adapters', () => {
         writtenHeaders = headers;
       },
       end(chunk?: Buffer) {
-        if (chunk) writtenBody = chunk;
+        if (chunk) writtenBody = Buffer.from(chunk);
       },
     };
 

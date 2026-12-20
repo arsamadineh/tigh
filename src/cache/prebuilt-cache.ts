@@ -18,6 +18,14 @@ export class GhostLedger {
     return this.map.get(key);
   }
 
+  contains(key: string): boolean {
+    return this.map.has(key);
+  }
+
+  record(key: string, freq = 1): void {
+    this.set(key, (this.map.get(key) ?? 0) + freq);
+  }
+
   set(key: string, freq: number): void {
     if (this.map.has(key)) {
       this.map.set(key, freq);
@@ -50,26 +58,36 @@ export class GhostLedger {
   }
 }
 
+export interface CacheItemMeta {
+  swr?: number;
+  etag?: string;
+  contentType?: string;
+  status?: number;
+  tags?: string[];
+  /** Response headers replayed together with the cached body */
+  headers?: Record<string, string>;
+}
+
 export interface CacheItem {
   value: Uint8Array;
   expiresAt: number;
+  staleUntil: number;
   size: number;
   freq: number;
+  etag?: string;
+  contentType?: string;
+  status?: number;
+  tags?: string[];
+  /** Response headers replayed together with the cached body */
+  headers?: Record<string, string>;
 }
 
 /**
- * Prebuilt response cache with S3-FIFO queues and W-TinyLFU admission filter.
+ * Prebuilt response cache with S3-FIFO queues, W-TinyLFU admission filter,
+ * Stale-While-Revalidate (SWR) support, and O(1) Tag Invalidation.
  *
- * Stores pre-serialized Uint8Array fragments so the hot-path never calls
- * JSON.stringify or JSON.parse.
- *
- * S3-FIFO uses three FIFO queues:
- * - `inQueue` (25% capacity): landing queue for newly admitted items.
- * - `probation` (25% capacity): second chance for items evicted from inQueue.
- * - `main` (50% capacity): long-term high-frequency items.
- *
- * W-TinyLFU uses the GhostLedger to make smart admission decisions on
- * eviction pressure, preventing cache pollution from one-time scans.
+ * Stores pre-serialized Uint8Array fragments and pre-computed ETags so the
+ * hot-path never calls JSON.stringify, JSON.parse, TextDecoder, or hash functions.
  */
 export class PrebuiltCache {
   private readonly maxSize: number;
@@ -83,10 +101,13 @@ export class PrebuiltCache {
   private readonly probation: Map<string, CacheItem> = new Map();
   private readonly main: Map<string, CacheItem> = new Map();
 
+  // O(1) Tag -> Keys index
+  private readonly tagIndex: Map<string, Set<string>> = new Map();
+
   private ghost: GhostLedger;
   private readonly freq = new Map<string, number>();
 
-  private stats = { hits: 0, misses: 0 };
+  private stats = { hits: 0, misses: 0, staleHits: 0 };
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(config: Partial<CacheConfig> = {}) {
@@ -107,52 +128,88 @@ export class PrebuiltCache {
 
     if (cfg.checkInterval > 0) {
       this.cleanupTimer = setInterval(() => this.evictExpired(), cfg.checkInterval);
+      if (typeof (this.cleanupTimer as any)?.unref === 'function') {
+        (this.cleanupTimer as any).unref();
+      }
+    }
+  }
+
+  private indexTags(key: string, tags?: string[]): void {
+    if (!tags || tags.length === 0) return;
+    for (const tag of tags) {
+      let set = this.tagIndex.get(tag);
+      if (!set) {
+        set = new Set();
+        this.tagIndex.set(tag, set);
+      }
+      set.add(key);
+    }
+  }
+
+  private removeTags(key: string, tags?: string[]): void {
+    if (!tags || tags.length === 0) return;
+    for (const tag of tags) {
+      const set = this.tagIndex.get(tag);
+      if (set) {
+        set.delete(key);
+        if (set.size === 0) this.tagIndex.delete(tag);
+      }
     }
   }
 
   /**
-   * Retrieves a pre-serialized fragment or null on miss. Zero parsing overhead.
+   * Retrieves the full CacheItem entry and whether it is in its SWR window.
+   * Zero decoding, zero allocation.
    */
-  get(key: string): Uint8Array | null {
+  getEntry(key: string): { item: CacheItem; isStale: boolean } | null {
     const now = Date.now();
 
     // 1. Check main queue
     let item = this.main.get(key);
     if (item) {
-      if (item.expiresAt <= now) {
+      if (item.staleUntil <= now) {
         this.main.delete(key);
         this.freq.delete(key);
+        this.removeTags(key, item.tags);
       } else {
+        const isStale = item.expiresAt <= now;
         this.stats.hits++;
+        if (isStale) this.stats.staleHits++;
         this.freq.set(key, (this.freq.get(key) || 0) + 1);
-        return item.value;
+        return { item, isStale };
       }
     }
 
     // 2. Check probation queue (promote to main on hit)
     item = this.probation.get(key);
     if (item) {
-      if (item.expiresAt <= now) {
+      if (item.staleUntil <= now) {
         this.probation.delete(key);
         this.freq.delete(key);
+        this.removeTags(key, item.tags);
       } else {
+        const isStale = item.expiresAt <= now;
         this.stats.hits++;
+        if (isStale) this.stats.staleHits++;
         this.freq.set(key, (this.freq.get(key) || 0) + 1);
         this.promoteToMain(key, item);
-        return item.value;
+        return { item, isStale };
       }
     }
 
     // 3. Check inQueue
     item = this.inQueue.get(key);
     if (item) {
-      if (item.expiresAt <= now) {
+      if (item.staleUntil <= now) {
         this.inQueue.delete(key);
         this.freq.delete(key);
+        this.removeTags(key, item.tags);
       } else {
+        const isStale = item.expiresAt <= now;
         this.stats.hits++;
+        if (isStale) this.stats.staleHits++;
         this.freq.set(key, (this.freq.get(key) || 0) + 1);
-        return item.value;
+        return { item, isStale };
       }
     }
 
@@ -161,20 +218,39 @@ export class PrebuiltCache {
   }
 
   /**
-   * Stores a pre-serialized fragment into the cache.
+   * Retrieves a pre-serialized fragment or null on miss. Zero parsing overhead.
    */
-  set(key: string, value: Uint8Array, ttl?: number): void {
+  get(key: string): Uint8Array | null {
+    const entry = this.getEntry(key);
+    if (!entry || entry.isStale) return null;
+    return entry.item.value;
+  }
+
+  /**
+   * Stores a pre-serialized fragment into the cache with optional metadata (SWR, ETag, Tags).
+   */
+  set(key: string, value: Uint8Array, ttl?: number, meta?: CacheItemMeta): void {
     const now = Date.now();
     const effectiveTTL = ttl ?? this.defaultTTL;
+    const swrMs = meta?.swr ?? 0;
     const size = value.byteLength;
     const expiresAt = now + effectiveTTL;
+    const staleUntil = expiresAt + swrMs;
+
+    this.indexTags(key, meta?.tags);
 
     // Refresh if already present in main
     let item = this.main.get(key);
     if (item) {
       item.value = value;
       item.expiresAt = expiresAt;
+      item.staleUntil = staleUntil;
       item.size = size;
+      if (meta?.etag !== undefined) item.etag = meta.etag;
+      if (meta?.contentType !== undefined) item.contentType = meta.contentType;
+      if (meta?.status !== undefined) item.status = meta.status;
+      if (meta?.tags !== undefined) item.tags = meta.tags;
+      if (meta?.headers !== undefined) item.headers = meta.headers;
       this.freq.set(key, (this.freq.get(key) || 0) + 1);
       return;
     }
@@ -185,8 +261,14 @@ export class PrebuiltCache {
       this.promoteToMain(key, {
         value,
         expiresAt,
+        staleUntil,
         size,
         freq: (this.freq.get(key) || 0) + 1,
+        etag: meta?.etag ?? item.etag,
+        contentType: meta?.contentType ?? item.contentType,
+        status: meta?.status ?? item.status,
+        tags: meta?.tags ?? item.tags,
+        headers: meta?.headers ?? item.headers,
       });
       return;
     }
@@ -196,7 +278,13 @@ export class PrebuiltCache {
     if (item) {
       item.value = value;
       item.expiresAt = expiresAt;
+      item.staleUntil = staleUntil;
       item.size = size;
+      if (meta?.etag !== undefined) item.etag = meta.etag;
+      if (meta?.contentType !== undefined) item.contentType = meta.contentType;
+      if (meta?.status !== undefined) item.status = meta.status;
+      if (meta?.tags !== undefined) item.tags = meta.tags;
+      if (meta?.headers !== undefined) item.headers = meta.headers;
       this.freq.set(key, (this.freq.get(key) || 0) + 1);
       return;
     }
@@ -206,8 +294,14 @@ export class PrebuiltCache {
     const entry: CacheItem = {
       value,
       expiresAt,
+      staleUntil,
       size,
       freq: Math.max(1, ghostFreq + 1),
+      etag: meta?.etag,
+      contentType: meta?.contentType,
+      status: meta?.status,
+      tags: meta?.tags,
+      headers: meta?.headers,
     };
 
     this.admit(key, entry);
@@ -229,6 +323,7 @@ export class PrebuiltCache {
           if (nextProbEntry) {
             const [probVictimKey, probVictim] = nextProbEntry as [string, CacheItem];
             this.probation.delete(probVictimKey);
+            this.removeTags(probVictimKey, probVictim.tags);
             this.ghost.set(probVictimKey, probVictim.freq);
             this.freq.delete(probVictimKey);
 
@@ -241,6 +336,7 @@ export class PrebuiltCache {
                 if (nextMainEntry) {
                   const [mainVictimKey, mainVictim] = nextMainEntry as [string, CacheItem];
                   this.main.delete(mainVictimKey);
+                  this.removeTags(mainVictimKey, mainVictim.tags);
                   this.ghost.set(mainVictimKey, mainVictim.freq);
                   this.freq.delete(mainVictimKey);
                 }
@@ -248,6 +344,8 @@ export class PrebuiltCache {
               this.main.set(key, entry);
               this.freq.set(key, entry.freq);
               return;
+            } else {
+              this.removeTags(victimKey, victim.tags);
             }
           }
         } else {
@@ -267,6 +365,7 @@ export class PrebuiltCache {
       if (nextMainEntry) {
         const [mainVictimKey, mainVictim] = nextMainEntry as [string, CacheItem];
         this.main.delete(mainVictimKey);
+        this.removeTags(mainVictimKey, mainVictim.tags);
         this.ghost.set(mainVictimKey, mainVictim.freq);
         this.freq.delete(mainVictimKey);
       }
@@ -280,6 +379,11 @@ export class PrebuiltCache {
   }
 
   delete(key: string): boolean {
+    const item =
+      this.main.get(key) || this.probation.get(key) || this.inQueue.get(key);
+    if (item) {
+      this.removeTags(key, item.tags);
+    }
     const deleted =
       this.main.delete(key) ||
       this.probation.delete(key) ||
@@ -293,8 +397,9 @@ export class PrebuiltCache {
     const now = Date.now();
     for (const map of [this.main, this.probation, this.inQueue]) {
       for (const [key, item] of map) {
-        if (item.expiresAt <= now) {
+        if (item.staleUntil <= now) {
           map.delete(key);
+          this.removeTags(key, item.tags);
           this.freq.delete(key);
           this.ghost.set(key, item.freq);
         }
@@ -306,9 +411,10 @@ export class PrebuiltCache {
     this.main.clear();
     this.probation.clear();
     this.inQueue.clear();
+    this.tagIndex.clear();
     this.freq.clear();
     this.ghost.clear();
-    this.stats = { hits: 0, misses: 0 };
+    this.stats = { hits: 0, misses: 0, staleHits: 0 };
   }
 
   size(): number {
@@ -328,19 +434,39 @@ export class PrebuiltCache {
     return {
       hits: this.stats.hits,
       misses: this.stats.misses,
+      staleHits: this.stats.staleHits,
       hitRate: total > 0 ? this.stats.hits / total : 0,
       size: this.size(),
       memoryBytes: this.memoryBytes(),
     };
   }
 
+  /**
+   * O(1) / O(k) tag-based cache invalidation without regex scanning.
+   */
+  invalidateTag(tag: string): number {
+    const keys = this.tagIndex.get(tag);
+    if (!keys || keys.size === 0) return 0;
+    let count = 0;
+    for (const key of [...keys]) {
+      if (this.delete(key)) count++;
+    }
+    this.tagIndex.delete(tag);
+    return count;
+  }
+
   invalidatePattern(pattern: string): number {
+    // Fast-path exact match if no wildcard
+    if (!pattern.includes('*')) {
+      return this.delete(pattern) ? 1 : 0;
+    }
     const regex = new RegExp('^' + pattern.replace(/\*/g, '.*') + '$');
     let count = 0;
     for (const map of [this.main, this.probation, this.inQueue]) {
-      for (const key of [...map.keys()]) {
+      for (const [key, item] of [...map.entries()]) {
         if (regex.test(key)) {
           map.delete(key);
+          this.removeTags(key, item.tags);
           this.freq.delete(key);
           count++;
         }
@@ -369,10 +495,10 @@ export class PrebuiltCache {
     }
   }
 
-  setJson<T = unknown>(key: string, value: T, ttl?: number): void {
+  setJson<T = unknown>(key: string, value: T, ttl?: number, meta?: CacheItemMeta): void {
     const text = typeof value === 'string' ? value : JSON.stringify(value);
     const bytes = new TextEncoder().encode(text);
-    this.set(key, bytes, ttl);
+    this.set(key, bytes, ttl, meta);
   }
 }
 
@@ -387,10 +513,14 @@ export async function withSingleFlight(
   cache: PrebuiltCache,
   key: string,
   factory: () => Promise<Uint8Array>,
-  ttl?: number
+  ttl?: number,
+  meta?: CacheItemMeta,
+  bypassCacheRead = false
 ): Promise<Uint8Array> {
-  const cached = cache.get(key);
-  if (cached) return cached;
+  if (!bypassCacheRead) {
+    const cached = cache.get(key);
+    if (cached) return cached;
+  }
 
   let inflight = inflightMap.get(cache);
   if (!inflight) {
@@ -404,7 +534,7 @@ export async function withSingleFlight(
   const promise = (async () => {
     try {
       const value = await factory();
-      cache.set(key, value, ttl);
+      cache.set(key, value, ttl, meta);
       return value;
     } finally {
       inflight?.delete(key);

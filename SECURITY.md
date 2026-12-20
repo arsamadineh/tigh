@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in Tigh, please email security@example.com instead of using the issue tracker. Please include:
+If you discover a security vulnerability in Tigh, please email arsam@arsamadineh.ir instead of using the issue tracker. Please include:
 
 1. Description of the vulnerability
 2. Steps to reproduce
@@ -28,7 +28,9 @@ When using Tigh in production:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.0.1   | ✓ Current release  |
+| 2.x     | Yes                |
+| 1.x     | No, please upgrade |
+| 0.x     | No, please upgrade |
 
 ## Security Updates
 

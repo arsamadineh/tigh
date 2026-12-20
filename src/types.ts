@@ -1,3 +1,7 @@
+import type { CircuitBreakerConfig, CircuitBreakerStats, CircuitState } from './circuit-breaker/types';
+
+export type { CircuitBreakerConfig, CircuitBreakerStats, CircuitState } from './circuit-breaker/types';
+
 export type HttpMethod =
   | 'GET'
   | 'POST'
@@ -25,6 +29,7 @@ export interface TighRequest {
   query: Record<string, string>;
   params: RouteParams;
   body: unknown;
+  rawBody?: string | Uint8Array;
   ip: string;
   timestamp: number;
 }
@@ -72,6 +77,10 @@ export interface RouteCacheConfig {
   key?: (req: TighRequest) => string;
   /** Custom TTL in milliseconds for this route */
   ttl?: number;
+  /** Optional Stale-While-Revalidate window in milliseconds beyond ttl */
+  swr?: number;
+  /** Optional semantic cache tags for O(1) group invalidation */
+  tags?: string[];
   /** Predicate to bypass caching dynamically based on request */
   shouldCache?: (req: TighRequest) => boolean;
 }
@@ -85,7 +94,8 @@ export interface EngineRoute {
   handler: RouteHandler;
   middlewares?: MiddlewareFn[];
   cache?: RouteCacheConfig;
-  rateLimit?: Partial<RateLimitConfig>;
+  rateLimit?: Partial<RateLimitConfig> | false;
+  circuitBreaker?: Partial<CircuitBreakerConfig> | false;
 }
 
 /**
@@ -123,35 +133,6 @@ export interface RateLimitResult {
   resetAt: number;
   limit: number;
   retryAfter?: number;
-}
-
-/**
- * States of the circuit breaker state machine.
- */
-export type CircuitState = 'closed' | 'open' | 'half-open';
-
-/**
- * Circuit breaker configuration parameters.
- */
-export interface CircuitBreakerConfig {
-  /** Number of consecutive failures before tripping to open */
-  failureThreshold: number;
-  /** Duration in milliseconds the circuit remains open before entering half-open */
-  recoveryTimeout: number;
-  /** Number of trial requests allowed in half-open state */
-  halfOpenMaxAttempts: number;
-  /** Rolling monitoring period in milliseconds */
-  monitoringPeriod: number;
-}
-
-/**
- * Circuit breaker telemetry statistics.
- */
-export interface CircuitBreakerStats {
-  state: CircuitState;
-  failures: number;
-  successes: number;
-  totalTrips: number;
 }
 
 /**
@@ -209,10 +190,78 @@ export interface MetricsSnapshot {
     byKey: Record<string, { allowed: number; rejected: number }>;
   };
   circuitBreaker: CircuitBreakerStats;
+  namedCircuits: Record<string, CircuitBreakerStats>;
+  namedLimiters: Record<string, { totalRequests: number; rejected: number }>;
+  customCounters: Record<string, number>;
+  customGauges: Record<string, number>;
   uptime: number;
   startedAt: string;
   instanceId: string;
   timestamp: number;
+}
+
+/**
+ * Health check probe result.
+ */
+export interface HealthProbeResult {
+  status: 'healthy' | 'degraded' | 'unhealthy';
+  latencyMs: number;
+  details?: Record<string, unknown>;
+  error?: string;
+}
+
+/**
+ * Health check probe function signature.
+ */
+export type HealthProbeFn = () =>
+  | Promise<HealthProbeResult | boolean>
+  | HealthProbeResult
+  | boolean;
+
+/**
+ * Aggregated health probe report.
+ */
+export interface HealthReport {
+  ok: boolean;
+  status: 'healthy' | 'degraded' | 'unhealthy';
+  timestamp: number;
+  probes: Record<string, HealthProbeResult>;
+}
+
+/**
+ * Engine runtime kill-switch state controlled locally or by a remote control plane.
+ */
+export type KillSwitchState = 'ACTIVE' | 'THROTTLED' | 'MAINTENANCE' | 'SUSPENDED';
+
+/**
+ * Remote control payload pushed or returned by a control plane.
+ */
+export interface RemoteControlPayload<T = Record<string, unknown>> {
+  killSwitch?: KillSwitchState;
+  circuitOverrides?: Record<string, CircuitState>;
+  rateLimitOverrides?: Record<string, Partial<RateLimitConfig>>;
+  cacheInvalidations?:
+    | {
+        tags?: string[];
+        patterns?: string[];
+      }
+    | string[];
+  engineConfig?: Partial<EngineConfig>;
+  remoteConfig?: T;
+  signature?: string;
+}
+
+/**
+ * Configuration for the background telemetry & control-plane pulse daemon.
+ */
+export interface PulseConfig {
+  endpointUrl: string;
+  deploymentId: string;
+  hmacSecret: string;
+  intervalMs?: number;
+  timeoutMs?: number;
+  signatureHeader?: string;
+  deploymentHeader?: string;
 }
 
 /**
@@ -231,63 +280,6 @@ export interface EngineConfig {
 }
 
 export type CreateEngineConfig = Partial<EngineConfig>;
-
-/**
- * Unified Engine interface.
- */
-export interface Engine {
-  route(definition: EngineRoute): Engine;
-  get(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  post(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  put(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  delete(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  patch(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  options(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  head(
-    path: string,
-    handler: RouteHandler,
-    middlewaresOrOptions?: MiddlewareFn[] | Partial<EngineRoute>,
-    options?: Partial<EngineRoute>
-  ): Engine;
-  use(middleware: MiddlewareFn): Engine;
-  group(prefix: string, callback: (router: Engine) => void): Engine;
-  handle(method: HttpMethod, path: string, req: TighRequest): Promise<TighResponse>;
-  flushMetrics(): MetricsSnapshot;
-  invalidateCache(pattern: string): number;
-  destroy(): void;
-  /** Web-standard Fetch API boundary */
-  fetch(request: globalThis.Request): Promise<globalThis.Response>;
-}
 
 /* ==========================================================================
  * Legacy v0 Compatibility Types

@@ -1,4 +1,4 @@
-import type { CircuitBreakerConfig, CircuitBreakerStats, CircuitState } from '../types';
+import type { CircuitBreakerConfig, CircuitBreakerStats, CircuitState } from './types';
 
 /**
  * Error thrown when a call is attempted while the circuit is OPEN.
@@ -27,7 +27,7 @@ const DEFAULT_CONFIG: CircuitBreakerConfig = {
  * trips it back to OPEN.
  */
 export class TighCircuitBreaker {
-  private readonly config: CircuitBreakerConfig;
+  private config: CircuitBreakerConfig;
   private state: CircuitState = 'closed';
   private failures = 0;
   private successes = 0;
@@ -42,6 +42,31 @@ export class TighCircuitBreaker {
       ...DEFAULT_CONFIG,
       ...config,
     };
+  }
+
+  /**
+   * Dynamically adjusts circuit breaker parameters at runtime.
+   */
+  updateConfig(partial: Partial<CircuitBreakerConfig>): void {
+    this.config = {
+      ...this.config,
+      ...partial,
+    };
+  }
+
+  getConfig(): Readonly<CircuitBreakerConfig> {
+    return this.config;
+  }
+
+  /**
+   * Remotely forces the circuit breaker into a target state ('closed' | 'open' | 'half-open').
+   */
+  forceState(state: CircuitState): void {
+    if (this.state === state) {
+      this.stateEnteredAt = this.now();
+      return;
+    }
+    this.transition(state);
   }
 
   private now(): number {

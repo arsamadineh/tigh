@@ -12,7 +12,7 @@ import type { RateLimitConfig, RateLimitResult, TighRequest } from '../types';
  * and legacy headers (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`).
  */
 export class TighGcraRateLimiter {
-  private readonly config: RateLimitConfig;
+  private config: RateLimitConfig;
   private readonly tat: Map<string, number> = new Map();
   private readonly stats = {
     totalRequests: 0,
@@ -28,9 +28,57 @@ export class TighGcraRateLimiter {
       strategy: 'gcra',
       ...config,
     };
+    this.scheduleCleanup();
+  }
+
+  private scheduleCleanup(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
     if (this.config.windowMs > 0) {
       this.cleanupTimer = setInterval(() => this.cleanup(), this.config.windowMs * 2);
+      if (typeof (this.cleanupTimer as any)?.unref === 'function') {
+        (this.cleanupTimer as any).unref();
+      }
     }
+  }
+
+  /**
+   * Dynamically adjusts windowMs, maxRequests, or keyGenerator at runtime
+   * without losing existing Theoretical Arrival Time (TAT) state.
+   */
+  updateConfig(partial: Partial<RateLimitConfig>): void {
+    const prevWindowMs = Math.max(1, this.config.windowMs);
+    const prevLimit = Math.max(1, this.config.maxRequests);
+    const prevInterval = prevWindowMs / prevLimit;
+
+    this.config = {
+      ...this.config,
+      ...partial,
+    };
+
+    const nextWindowMs = Math.max(1, this.config.windowMs);
+    const nextLimit = Math.max(1, this.config.maxRequests);
+    const nextInterval = nextWindowMs / nextLimit;
+
+    if (prevInterval !== nextInterval && this.tat.size > 0) {
+      const now = Date.now();
+      const ratio = nextInterval / prevInterval;
+      for (const [key, t] of this.tat.entries()) {
+        if (t > now) {
+          this.tat.set(key, now + (t - now) * ratio);
+        }
+      }
+    }
+
+    if (partial.windowMs !== undefined && partial.windowMs !== prevWindowMs) {
+      this.scheduleCleanup();
+    }
+  }
+
+  getConfig(): Readonly<RateLimitConfig> {
+    return this.config;
   }
 
   private getKey(req: TighRequest): string {
@@ -48,15 +96,16 @@ export class TighGcraRateLimiter {
     );
   }
 
-  check(req: TighRequest): RateLimitResult {
+  /**
+   * Direct key-based GCRA rate-limit evaluation without requiring a TighRequest.
+   */
+  checkKey(key: string, cost: number = 1, now: number = Date.now()): RateLimitResult {
     this.stats.totalRequests++;
-    const key = this.getKey(req);
-    const now = Date.now();
 
     const limit = Math.max(1, this.config.maxRequests);
     const windowMs = Math.max(1, this.config.windowMs);
     // Emission interval between permitted cells (ms per request)
-    const interval = windowMs / limit;
+    const interval = (windowMs / limit) * Math.max(1, cost);
     // Burst tolerance (burst allowance = windowMs)
     const tolerance = windowMs;
 
@@ -99,6 +148,11 @@ export class TighGcraRateLimiter {
     this.stats.byKey.set(key, keyStats);
 
     return result;
+  }
+
+  check(req: TighRequest, cost?: number): RateLimitResult {
+    const key = this.getKey(req);
+    return this.checkKey(key, cost, req.timestamp);
   }
 
   /**

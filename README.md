@@ -3,7 +3,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.0+-blue.svg)](https://www.typescriptlang.org/)
 [![Runtime](https://img.shields.io/badge/Runtime-Bun%20%7C%20Node%20%7C%20Cloudflare%20%7C%20Next.js-black.svg)]()
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-green.svg)]()
-[![Tests](https://img.shields.io/badge/Tests-53%20Passing-brightgreen.svg)]()
+[![Tests](https://img.shields.io/badge/Tests-69%20Passing-brightgreen.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Tigh (`تیغ`, Persian for *Blade*) is a zero-dependency TypeScript API engine built around standard Web APIs (`Request` and `Response`). It includes a compiled radix trie router, pre-serialized S3-FIFO fragment cache, GCRA virtual-clock rate limiting, a three-state circuit breaker, and bounded DDSketch latency telemetry.
@@ -21,22 +21,21 @@ Designed to run anywhere with no runtime-specific locks, Tigh works identically 
 - **Circuit Breaker**: Tracks downstream failure rates through `closed`, `open`, and `half-open` states with fast-fail 503 responses and trial probes.
 - **DDSketch Telemetry**: Memory-bounded streaming quantile estimator (P50, P90, P95, P99) with logarithmic buckets and native Prometheus exposition format.
 - **Web-Standard Fetch Boundary**: The core server exposes `fetch(request: Request): Promise<Response>`, enabling drop-in integration with modern edge runtimes.
+- **Operations Controls**: Named health probes, a runtime kill switch, live configuration updates, and an optional signed pulse to a control plane.
+- **HMAC Utilities**: `signHmacSha256` and `verifyHmacSignature` for webhook payloads, with constant-time comparison.
 - **Backward Compatibility**: Fully backward compatible with legacy v0 interfaces and configuration options.
 
 ---
 
 ## Installation
 
+Each release ships a ready-to-install package. It works with npm, pnpm and Bun:
+
 ```bash
-# npm
-npm install tigh
-
-# bun
-bun add tigh
-
-# pnpm
-pnpm add tigh
+npm install https://github.com/arsamadineh/tigh/releases/download/v2.0.0/tigh-2.0.0.tgz
 ```
+
+Node.js 20 or later is required when running on Node. On Cloudflare Workers, enable the `nodejs_compat` flag, because the HMAC utilities use `node:crypto`.
 
 ---
 
@@ -121,6 +120,16 @@ engine.get('/node', async () => jsonBody({ runtime: 'node' }));
 
 const server = http.createServer(createNodeHandler(engine));
 server.listen(3000, () => console.log('Listening on http://localhost:3000'));
+```
+
+The Node adapter accepts options for body size, trusted proxies and compression:
+
+```typescript
+createNodeHandler(engine, {
+  maxBodyBytes: 256 * 1024,          // default is 1 MiB, larger bodies get 413
+  trustedProxies: ['10.0.0.0/8'],    // forwarded IP headers are ignored unless the socket matches
+  compressJson: true,                // gzip JSON bodies above 1 KiB when the client accepts it
+});
 ```
 
 ---
@@ -229,6 +238,73 @@ console.log(`Cache Hit Rate: ${snapshot.cache.hitRate * 100}%`);
 const prometheusOutput = metrics.toPrometheus();
 ```
 
+### 6. Stale-While-Revalidate and Cache Tags
+
+A route can keep serving an expired response while one background request refreshes it. Tags remove related entries together:
+
+```typescript
+engine.get('/products', async () => jsonBody(await loadProducts()), {
+  cache: { ttl: 30000, swr: 300000, tags: ['products'] },
+});
+
+engine.invalidateTag('products');
+```
+
+The `x-cache` response header reports `MISS`, `HIT` or `STALE`.
+
+### 7. Per-Route and Named Limits
+
+```typescript
+// Tighter limit and a separate circuit for one route
+engine.post('/login', loginHandler, {
+  rateLimit: { maxRequests: 5, windowMs: 60000 },
+  circuitBreaker: { failureThreshold: 3 },
+});
+
+// No limit at all for a health route
+engine.get('/health', healthHandler, { rateLimit: false });
+
+// A limiter that is not tied to HTTP requests
+const sms = engine.useLimiter('sms', { maxRequests: 10, windowMs: 3600000 });
+const allowed = sms.checkKey('user:42').allowed;
+```
+
+### 8. Health Probes
+
+```typescript
+engine.registerProbe('database', async () => {
+  await db.query('select 1');
+  return true;
+});
+
+const report = await engine.runHealthProbes();
+// report.status -> 'healthy' | 'degraded' | 'unhealthy'
+```
+
+### 9. Kill Switch and Live Configuration
+
+```typescript
+engine.setKillSwitch('MAINTENANCE'); // 503 for everything except health and metrics routes
+engine.setKillSwitch('THROTTLED');   // an extra limiter at 20% of the normal rate
+engine.setKillSwitch('SUSPENDED');   // 503 for everything
+engine.setKillSwitch('ACTIVE');
+
+engine.updateConfig({ rateLimit: { maxRequests: 50, windowMs: 60000, strategy: 'gcra' } });
+```
+
+`engine.startPulse(...)` sends metrics and probe results to an endpoint you choose, and applies the commands it returns only if their HMAC signature is valid. It is off unless you call it.
+
+### 10. Webhook Signatures
+
+```typescript
+import { verifyHmacSignature } from 'tigh/crypto';
+
+engine.post('/webhook', (req) => {
+  const valid = verifyHmacSignature(secret, req.rawBody ?? '', req.headers['x-signature'] ?? '');
+  return valid ? jsonBody({ ok: true }) : problemResponse(401, 'Unauthorized', 'Invalid signature');
+});
+```
+
 ---
 
 ## Use Cases
@@ -288,20 +364,20 @@ console.log(res2.body);   // null
 bun test
 ```
 
-```
-bun test v1.4.4
-PASS test/router.test.ts (11 tests)
-PASS test/cache.test.ts (13 tests)
-PASS test/rate-limiter.test.ts (7 tests)
-PASS test/circuit-breaker.test.ts (5 tests)
-PASS test/telemetry.test.ts (4 tests)
-PASS test/server.test.ts (8 tests)
-PASS test/adapters.test.ts (5 tests)
+The suite has 69 tests in 9 files. They cover routing, caching, rate limiting, the circuit breaker, telemetry, the server, the adapters and the 2.0 control features.
 
-53 pass
-0 fail
-Ran 53 tests across 7 files. [250ms]
-```
+---
+
+## Upgrading from 1.x
+
+Route code written for 1.x keeps working. Check these points:
+
+- The Node adapter no longer trusts `X-Forwarded-For` by default. Behind a proxy, set `trustedProxies`, or every client shares the proxy's IP for rate limiting.
+- The Node adapter rejects bodies above 1 MiB with 413 and malformed JSON with 400. Raise `maxBodyBytes` if you accept larger uploads.
+- The `Engine` interface has new required methods. This matters only if you implement it yourself.
+- Unknown routes and CORS preflight requests no longer consume rate limit quota.
+
+The [changelog](CHANGELOG.md) has the full list.
 
 ---
 

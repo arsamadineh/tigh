@@ -1,7 +1,7 @@
 {
   "name": "tigh",
-  "version": "1.0.0",
-  "description": "Ultra-fast, zero-dependency, multi-runtime TypeScript API engine featuring compiled Radix routing, S3-FIFO fragment caching, GCRA rate limiting, circuit breaker, and DDSketch telemetry",
+  "version": "2.0.0",
+  "description": "Zero-dependency TypeScript API engine: radix router, S3-FIFO response cache, GCRA rate limiter, circuit breaker, DDSketch telemetry, health probes and kill switch",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -65,19 +65,25 @@
       "types": "./dist/adapters/node.d.ts",
       "import": "./dist/adapters/node.js",
       "default": "./dist/adapters/node.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "import": "./dist/crypto.js",
+      "default": "./dist/crypto.js"
     }
   },
   "files": [
     "dist",
     "README.md",
     "README_FA.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/fix-extensions.mjs",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "tsc"
+    "prepack": "npm run build"
   },
   "keywords": [
     "api",
@@ -95,12 +101,22 @@
     "bun",
     "cloudflare-workers",
     "nextjs",
-    "node"
+    "node",
+    "health-check",
+    "kill-switch",
+    "hmac"
   ],
   "author": "Arsam Adineh",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.5",
     "typescript": "^5.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/arsamadineh/tigh.git"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

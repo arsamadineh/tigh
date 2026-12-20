@@ -41,6 +41,9 @@ export class TighRateLimiter {
     }
     if (this.config.windowMs > 0) {
       this.cleanupTimer = setInterval(() => this.cleanup(), this.config.windowMs * 2);
+      if (typeof (this.cleanupTimer as any)?.unref === 'function') {
+        (this.cleanupTimer as any).unref();
+      }
     }
   }
 

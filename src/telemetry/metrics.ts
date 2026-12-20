@@ -34,6 +34,10 @@ export class TighMetrics {
     successes: 0,
     totalTrips: 0,
   };
+  private namedCircuitsStats: Record<string, CircuitBreakerStats> = {};
+  private namedLimitersStats: Record<string, { totalRequests: number; rejected: number }> = {};
+  private readonly customCounters = new Map<string, number>();
+  private readonly customGauges = new Map<string, number>();
 
   constructor(options?: { instanceId?: string; gamma?: number }) {
     this.sketch = new DDSketch({ gamma: options?.gamma ?? 0.01 });
@@ -105,6 +109,22 @@ export class TighMetrics {
     }
   }
 
+  updateNamedCircuits(circuits: Record<string, CircuitBreakerStats>): void {
+    this.namedCircuitsStats = { ...circuits };
+  }
+
+  updateNamedLimiters(limiters: Record<string, { totalRequests: number; rejected: number }>): void {
+    this.namedLimitersStats = { ...limiters };
+  }
+
+  incrementCounter(name: string, delta: number = 1): void {
+    this.customCounters.set(name, (this.customCounters.get(name) ?? 0) + delta);
+  }
+
+  setGauge(name: string, value: number): void {
+    this.customGauges.set(name, value);
+  }
+
   snapshot(): MetricsSnapshot {
     const total = this.sketch.count;
     const p = (pct: number) => this.sketch.percentile(pct);
@@ -144,6 +164,10 @@ export class TighMetrics {
       },
       rateLimit: { ...this.rateLimitStats },
       circuitBreaker: { ...this.circuitBreakerStats },
+      namedCircuits: { ...this.namedCircuitsStats },
+      namedLimiters: { ...this.namedLimitersStats },
+      customCounters: Object.fromEntries(this.customCounters),
+      customGauges: Object.fromEntries(this.customGauges),
       uptime: Date.now() - this.startTime,
       startedAt: new Date(this.startTime).toISOString(),
       instanceId: this.instanceId,
@@ -178,6 +202,52 @@ export class TighMetrics {
     lines.push('# TYPE tigh_cache_hit_ratio gauge');
     lines.push(`tigh_cache_hit_ratio ${snap.cache.hitRate}`);
 
+    const namedCircuitEntries = Object.entries(snap.namedCircuits);
+    if (namedCircuitEntries.length > 0) {
+      lines.push('# HELP tigh_named_circuit_state Named circuit breaker state (0=closed, 1=half-open, 2=open)');
+      lines.push('# TYPE tigh_named_circuit_state gauge');
+      for (const [name, stats] of namedCircuitEntries) {
+        const stateCode = stats.state === 'open' ? 2 : stats.state === 'half-open' ? 1 : 0;
+        lines.push(`tigh_named_circuit_state{name="${name}",state="${stats.state}"} ${stateCode}`);
+        lines.push(`tigh_named_circuit_failures_total{name="${name}"} ${stats.failures}`);
+        lines.push(`tigh_named_circuit_trips_total{name="${name}"} ${stats.totalTrips}`);
+      }
+    }
+
+    const namedLimiterEntries = Object.entries(snap.namedLimiters);
+    if (namedLimiterEntries.length > 0) {
+      lines.push('# HELP tigh_named_limiter_requests_total Total requests evaluated by named GCRA limiter');
+      lines.push('# TYPE tigh_named_limiter_requests_total counter');
+      for (const [name, stats] of namedLimiterEntries) {
+        lines.push(`tigh_named_limiter_requests_total{name="${name}"} ${stats.totalRequests}`);
+        lines.push(`tigh_named_limiter_rejected_total{name="${name}"} ${stats.rejected}`);
+      }
+    }
+
+    const counterEntries = Object.entries(snap.customCounters);
+    if (counterEntries.length > 0) {
+      lines.push('# HELP tigh_custom_counter Custom telemetry counter');
+      lines.push('# TYPE tigh_custom_counter counter');
+      for (const [name, val] of counterEntries) {
+        lines.push(`tigh_custom_counter{name="${name}"} ${val}`);
+        if (/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(name)) {
+          lines.push(`${name} ${val}`);
+        }
+      }
+    }
+
+    const gaugeEntries = Object.entries(snap.customGauges);
+    if (gaugeEntries.length > 0) {
+      lines.push('# HELP tigh_custom_gauge Custom telemetry gauge');
+      lines.push('# TYPE tigh_custom_gauge gauge');
+      for (const [name, val] of gaugeEntries) {
+        lines.push(`tigh_custom_gauge{name="${name}"} ${val}`);
+        if (/^[a-zA-Z_:][a-zA-Z0-9_:]*$/.test(name)) {
+          lines.push(`${name} ${val}`);
+        }
+      }
+    }
+
     return lines.join('\n') + '\n';
   }
 
@@ -195,6 +265,10 @@ export class TighMetrics {
       successes: 0,
       totalTrips: 0,
     };
+    this.namedCircuitsStats = {};
+    this.namedLimitersStats = {};
+    this.customCounters.clear();
+    this.customGauges.clear();
     this.startTime = Date.now();
     this.minLatency = Infinity;
     this.maxLatency = -Infinity;

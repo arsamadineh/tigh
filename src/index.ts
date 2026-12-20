@@ -29,6 +29,10 @@ export { TighCircuitBreaker, CircuitOpenError } from './circuit-breaker/circuit-
 // Telemetry & Metrics
 export { TighMetrics } from './telemetry/metrics';
 export { DDSketch, LatencyHistogram } from './telemetry/ddsketch';
+export { TighPulseDaemon } from './telemetry/pulse';
+
+// Cryptographic HMAC Utilities
+export { signHmacSha256, verifyHmacSignature } from './crypto';
 
 // Middleware
 export {
@@ -48,7 +52,7 @@ export {
 } from './adapters';
 
 // Default Instance
-export { engine, default } from './instance';
+export { engine, legacyEngine, default } from './instance';
 
 // Types
 export type {
@@ -71,9 +75,15 @@ export type {
   CircuitBreakerStats,
   CorsConfig,
   MetricsSnapshot,
+  HealthProbeResult,
+  HealthProbeFn,
+  HealthReport,
+  KillSwitchState,
+  RemoteControlPayload,
+  PulseConfig,
   EngineConfig,
   CreateEngineConfig,
-  Engine,
   Request,
   Response,
 } from './types';
+export type { Engine } from './engine-interface';

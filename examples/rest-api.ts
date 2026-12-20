@@ -1,5 +1,5 @@
 /**
- * Example 1: Full-featured REST API with Tigh v1
+ * Example 1: Full-featured REST API with Tigh
  *
  * Demonstrates:
  * - Route grouping and prefixing

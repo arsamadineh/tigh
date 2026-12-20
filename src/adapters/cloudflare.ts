@@ -1,4 +1,4 @@
-import type { Engine } from '../types';
+import type { Engine } from '../engine-interface';
 
 /**
  * Creates a fetch handler for Cloudflare Workers.
